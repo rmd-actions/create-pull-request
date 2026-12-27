@@ -298,6 +298,14 @@ export class GitHubHelper {
     branchRepository: string,
     branch: string
   ): Promise<CommitResponse> {
+    // Fail early rather than silently dropping changes from the signed commits
+    for (const commit of branchCommits) {
+      if (commit.unparsedChanges.length > 0) {
+        throw new Error(
+          `Unable to create signed commits because local commit ${commit.sha} contains unexpected diff entries: ${commit.unparsedChanges.join(', ')}`
+        )
+      }
+    }
     let headCommit: CommitResponse = {
       sha: baseCommit.sha,
       tree: baseCommit.tree,
@@ -332,16 +340,19 @@ export class GitHubHelper {
         commit.changes.map(async ({path, mode, status, dstSha}) => {
           if (mode === '160000') {
             // submodule
-            core.info(`Creating tree object for submodule commit at '${path}'`)
+            core.info(
+              `Creating tree object for submodule commit at '${path}' with status '${status}'`
+            )
             return <TreeObject>{
               path,
               mode,
-              sha: dstSha,
+              // A deleted submodule has a null dstSha; a null sha deletes the entry
+              sha: status === 'D' ? null : dstSha,
               type: 'commit'
             }
           } else {
             let sha: string | null = null
-            if (status === 'A' || status === 'M') {
+            if (status !== 'D') {
               try {
                 const {data: blob} = await blobCreationLimit(async () =>
                   this.octokit.rest.git.createBlob({
@@ -435,10 +446,12 @@ export class GitHubHelper {
     newHead: string
   ) {
     const repository = this.parseRepository(branchRepository)
-    const branchExists = await this.octokit.rest.repos
-      .getBranch({
+    // Check the git ref directly rather than using the branches API, which
+    // follows branch rename redirects and can return a different branch.
+    const branchExists = await this.octokit.rest.git
+      .getRef({
         ...repository,
-        branch: branch
+        ref: `heads/${branch}`
       })
       .then(
         () => true,
